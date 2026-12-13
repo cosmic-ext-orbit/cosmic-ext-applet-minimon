@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use cosmic::{
     cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry},
@@ -868,7 +868,7 @@ impl Default for GpuConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, PartialOrd, Ord)]
 pub enum ContentType {
     CpuUsage,
     CpuTemp,
@@ -931,6 +931,9 @@ pub struct MinimonConfig {
     pub disks1: DisksConfig,
     pub disks2: DisksConfig,
 
+    #[serde(default)]
+    pub content_master: BTreeMap<ContentType, bool>,
+
     pub gpus: HashMap<String, GpuConfig>,
 
     pub sysmon: Option<String>,
@@ -938,6 +941,16 @@ pub struct MinimonConfig {
     pub panel_spacing: u16,
 
     pub content_order: ContentOrder,
+}
+
+impl MinimonConfig {
+    pub fn content_master_enabled(&self, content: &ContentType) -> bool {
+        self.content_master.get(content).copied().unwrap_or(true)
+    }
+
+    pub fn set_content_master_enabled(&mut self, content: &ContentType, enabled: bool) {
+        self.content_master.insert(content.clone(), enabled);
+    }
 }
 
 impl Default for MinimonConfig {
@@ -966,6 +979,7 @@ impl Default for MinimonConfig {
                 variant: DisksVariant::Read,
                 ..Default::default()
             },
+            content_master: BTreeMap::new(),
             gpus: HashMap::new(),
             sysmon: None,
             panel_spacing: 3, // Slider setting for cosmic.space_xs()
@@ -1046,6 +1060,18 @@ mod tests {
             ChartColors::new(DeviceKind::Cpu, ChartKind::VerticalBar).for_theme(ThemeMode::Dark).graph1,
             ChartColors::new(DeviceKind::Cpu, ChartKind::Line).for_theme(ThemeMode::Dark).graph1
         );
+    }
+
+    #[test]
+    fn missing_content_master_entries_default_to_enabled() {
+        let config = MinimonConfig::default();
+        assert!(config.content_master_enabled(&ContentType::CpuUsage));
+        assert!(config.content_master_enabled(&ContentType::GpuInfo));
+
+        let mut config = MinimonConfig::default();
+        config.set_content_master_enabled(&ContentType::CpuUsage, false);
+        assert!(!config.content_master_enabled(&ContentType::CpuUsage));
+        assert!(config.content_master_enabled(&ContentType::GpuInfo));
     }
 
     #[test]

@@ -316,14 +316,15 @@ impl Sensor for Cpu {
         super::svg_icon_container::<Message>(svg)
     }
 
-    fn settings_ui(&'_ self) -> Element<'_, crate::app::Message> {
+    fn settings_ui(&'_ self, master_enabled: bool) -> Element<'_, crate::app::Message> {
         let config = &self.config;
         let kind = self.graph_kind();
 
-        let mut section = settings::section().add(
-            settings::item::builder(fl!("enable-chart"))
-                .toggler(config.chart_visible(), Message::ToggleCpuChart),
-        );
+        let mut section =
+            settings::section().add(settings::item::builder(fl!("enable-chart")).toggler_maybe(
+                config.chart_visible(),
+                master_enabled.then_some(Message::ToggleCpuChart),
+            ));
 
         if kind == ChartKind::StackedBars {
             section = section
@@ -345,23 +346,23 @@ impl Sensor for Cpu {
         }
 
         section = section
-            .add(
-                settings::item::builder(fl!("enable-value"))
-                    .toggler(config.value_visible(), Message::ToggleCpuValue),
-            )
+            .add(settings::item::builder(fl!("enable-value")).toggler_maybe(
+                config.value_visible(),
+                master_enabled.then_some(Message::ToggleCpuValue),
+            ))
             .add(crate::ui::value_colors_row(
                 config.use_graph_colors,
                 DeviceKind::Cpu,
                 None,
             ))
-            .add(
-                settings::item::builder(fl!("enable-label"))
-                    .toggler(config.label_visible(), Message::ToggleCpuLabel),
-            )
-            .add(
-                settings::item::builder(fl!("enable-icon"))
-                    .toggler(config.icon_visible(), Message::ToggleCpuIcon),
-            );
+            .add(settings::item::builder(fl!("enable-label")).toggler_maybe(
+                config.label_visible(),
+                master_enabled.then_some(Message::ToggleCpuLabel),
+            ))
+            .add(settings::item::builder(fl!("enable-icon")).toggler_maybe(
+                config.icon_visible(),
+                master_enabled.then_some(Message::ToggleCpuIcon),
+            ));
 
         if config.value_visible() {
             section = section.add(

@@ -1015,6 +1015,7 @@ impl Gpu {
     pub fn settings_usage_ui(
         &'_ self,
         config: &crate::config::GpuUsageConfig,
+        master_enabled: bool,
     ) -> Element<'_, crate::app::Message> {
         let kind = self.gpu.graph_kind();
         let id = self.id();
@@ -1022,18 +1023,18 @@ impl Gpu {
         let value_id = self.id();
 
         settings::section()
-            .add(
-                settings::item::builder(fl!("enable-chart"))
-                    .toggler(config.chart_visible(), move |value| {
-                        Message::GpuToggleChart(chart_id.clone(), DeviceKind::Gpu, value)
-                    }),
-            )
-            .add(
-                settings::item::builder(fl!("enable-value"))
-                    .toggler(config.value_visible(), move |value| {
-                        Message::GpuToggleValue(value_id.clone(), DeviceKind::Gpu, value)
-                    }),
-            )
+            .add(settings::item::builder(fl!("enable-chart")).toggler_maybe(
+                config.chart_visible(),
+                master_enabled.then_some(move |value| {
+                    Message::GpuToggleChart(chart_id.clone(), DeviceKind::Gpu, value)
+                }),
+            ))
+            .add(settings::item::builder(fl!("enable-value")).toggler_maybe(
+                config.value_visible(),
+                master_enabled.then_some(move |value| {
+                    Message::GpuToggleValue(value_id.clone(), DeviceKind::Gpu, value)
+                }),
+            ))
             .add(ui::value_colors_row(
                 config.use_graph_colors,
                 DeviceKind::Gpu,
@@ -1055,6 +1056,7 @@ impl Gpu {
     pub fn settings_vram_ui(
         &'_ self,
         config: &crate::config::GpuVramConfig,
+        master_enabled: bool,
     ) -> Element<'_, crate::app::Message> {
         let kind = self.vram.graph_kind();
         let id = self.id();
@@ -1062,18 +1064,18 @@ impl Gpu {
         let value_id = self.id();
 
         settings::section()
-            .add(
-                settings::item::builder(fl!("enable-chart"))
-                    .toggler(config.chart_visible(), move |value| {
-                        Message::GpuToggleChart(chart_id.clone(), DeviceKind::Vram, value)
-                    }),
-            )
-            .add(
-                settings::item::builder(fl!("enable-value"))
-                    .toggler(config.value_visible(), move |value| {
-                        Message::GpuToggleValue(value_id.clone(), DeviceKind::Vram, value)
-                    }),
-            )
+            .add(settings::item::builder(fl!("enable-chart")).toggler_maybe(
+                config.chart_visible(),
+                master_enabled.then_some(move |value| {
+                    Message::GpuToggleChart(chart_id.clone(), DeviceKind::Vram, value)
+                }),
+            ))
+            .add(settings::item::builder(fl!("enable-value")).toggler_maybe(
+                config.value_visible(),
+                master_enabled.then_some(move |value| {
+                    Message::GpuToggleValue(value_id.clone(), DeviceKind::Vram, value)
+                }),
+            ))
             .add(ui::value_colors_row(
                 config.use_graph_colors,
                 DeviceKind::Vram,
@@ -1095,6 +1097,7 @@ impl Gpu {
     pub fn settings_temp_ui(
         &'_ self,
         config: &crate::config::GpuTempConfig,
+        master_enabled: bool,
     ) -> Element<'_, crate::app::Message> {
         let kind = self.temp.graph_kind();
         let unit_id = self.id();
@@ -1104,22 +1107,18 @@ impl Gpu {
         let value_id = self.id();
 
         settings::section()
-            .add(
-                settings::item::builder(fl!("enable-chart")).toggler(
-                    config.chart_visible(),
-                    move |value| {
-                        Message::GpuToggleChart(chart_id.clone(), DeviceKind::GpuTemp, value)
-                    },
-                ),
-            )
-            .add(
-                settings::item::builder(fl!("enable-value")).toggler(
-                    config.value_visible(),
-                    move |value| {
-                        Message::GpuToggleValue(value_id.clone(), DeviceKind::GpuTemp, value)
-                    },
-                ),
-            )
+            .add(settings::item::builder(fl!("enable-chart")).toggler_maybe(
+                config.chart_visible(),
+                master_enabled.then_some(move |value| {
+                    Message::GpuToggleChart(chart_id.clone(), DeviceKind::GpuTemp, value)
+                }),
+            ))
+            .add(settings::item::builder(fl!("enable-value")).toggler_maybe(
+                config.value_visible(),
+                master_enabled.then_some(move |value| {
+                    Message::GpuToggleValue(value_id.clone(), DeviceKind::GpuTemp, value)
+                }),
+            ))
             .add(ui::value_colors_row(
                 config.use_graph_colors,
                 DeviceKind::GpuTemp,
@@ -1151,6 +1150,7 @@ impl Gpu {
     pub fn settings_device_ui(
         &'_ self,
         config: &crate::config::GpuConfig,
+        master_enabled: bool,
     ) -> cosmic::Element<'_, crate::app::Message> {
         // The label and icon are drawn once for the whole GPU, so they are kept
         // out of the per-chart sections above.
@@ -1161,16 +1161,18 @@ impl Gpu {
 
         let mut section = settings::section()
             .add(
-                settings::item::builder(fl!("enable-label"))
-                    .toggler(config.usage.label_visible(), move |value| {
-                        Message::GpuToggleLabel(label_id.clone(), value)
-                    }),
+                settings::item::builder(fl!("enable-label")).toggler_maybe(
+                    config.usage.label_visible(),
+                    master_enabled
+                        .then_some(move |value| Message::GpuToggleLabel(label_id.clone(), value)),
+                ),
             )
             .add(
-                settings::item::builder(fl!("enable-icon"))
-                    .toggler(config.usage.icon_visible(), move |value| {
-                        Message::GpuToggleIcon(icon_id.clone(), value)
-                    }),
+                settings::item::builder(fl!("enable-icon")).toggler_maybe(
+                    config.usage.icon_visible(),
+                    master_enabled
+                        .then_some(move |value| Message::GpuToggleIcon(icon_id.clone(), value)),
+                ),
             );
 
         if config.usage.value_visible() && config.vram.value_visible() {

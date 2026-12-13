@@ -335,7 +335,7 @@ impl Sensor for CpuTemp {
         super::svg_icon_container::<Message>(svg)
     }
 
-    fn settings_ui(&'_ self) -> Element<'_, crate::app::Message> {
+    fn settings_ui(&'_ self, master_enabled: bool) -> Element<'_, crate::app::Message> {
         let config = &self.config;
         let kind = self.graph_kind();
 
@@ -349,27 +349,27 @@ impl Sensor for CpuTemp {
         }
 
         let section = settings::section()
-            .add(
-                settings::item::builder(fl!("enable-chart"))
-                    .toggler(config.chart_visible(), Message::ToggleCpuTempChart),
-            )
-            .add(
-                settings::item::builder(fl!("enable-value"))
-                    .toggler(config.value_visible(), Message::ToggleCpuTempValue),
-            )
+            .add(settings::item::builder(fl!("enable-chart")).toggler_maybe(
+                config.chart_visible(),
+                master_enabled.then_some(Message::ToggleCpuTempChart),
+            ))
+            .add(settings::item::builder(fl!("enable-value")).toggler_maybe(
+                config.value_visible(),
+                master_enabled.then_some(Message::ToggleCpuTempValue),
+            ))
             .add(crate::ui::value_colors_row(
                 config.use_graph_colors,
                 DeviceKind::CpuTemp,
                 None,
             ))
-            .add(
-                settings::item::builder(fl!("enable-label"))
-                    .toggler(config.label_visible(), Message::ToggleCpuTempLabel),
-            )
-            .add(
-                settings::item::builder(fl!("enable-icon"))
-                    .toggler(config.icon_visible(), Message::ToggleCpuTempIcon),
-            )
+            .add(settings::item::builder(fl!("enable-label")).toggler_maybe(
+                config.label_visible(),
+                master_enabled.then_some(Message::ToggleCpuTempLabel),
+            ))
+            .add(settings::item::builder(fl!("enable-icon")).toggler_maybe(
+                config.icon_visible(),
+                master_enabled.then_some(Message::ToggleCpuTempIcon),
+            ))
             .add(ui::temperature_unit_row(
                 &self.unit_options,
                 Some(config.unit.into()),

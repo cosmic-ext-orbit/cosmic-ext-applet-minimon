@@ -319,6 +319,8 @@ pub enum Message {
     ToggleDisableOnBattery(String, bool),
     SysmonSelect(usize),
 
+    ToggleContentMaster(ContentType, bool),
+
     ChangeContentOrder(ContentOrderChange),
 }
 
@@ -479,35 +481,51 @@ impl cosmic::Application for Minimon {
         let mut elements: Vec<Element<Message>> = Vec::new();
 
         // If the applet is not visible, return an icon button to toggle the popup
-        if !self.data_is_visible {
+        let any_master_on = self
+            .config
+            .content_order
+            .order
+            .iter()
+            .any(|content| self.config.content_master_enabled(content));
+
+        if !self.data_is_visible || !any_master_on {
             elements.extend(self.simple_ui());
         } else {
+            let mut content_elements: Vec<Element<Message>> = Vec::new();
             for content in &self.config.content_order.order {
+                if !self.config.content_master_enabled(content) {
+                    continue;
+                }
                 match content {
                     ContentType::CpuUsage => {
-                        elements.extend(self.cpu_panel_ui(horizontal));
+                        content_elements.extend(self.cpu_panel_ui(horizontal));
                     }
                     ContentType::CpuTemp => {
-                        elements.extend(self.cpu_temp_panel_ui(horizontal));
+                        content_elements.extend(self.cpu_temp_panel_ui(horizontal));
                     }
                     ContentType::SystemLoad => {
-                        elements.extend(self.systemload_panel_ui(horizontal));
+                        content_elements.extend(self.systemload_panel_ui(horizontal));
                     }
                     ContentType::MemoryUsage => {
-                        elements.extend(self.memory_panel_ui(horizontal));
+                        content_elements.extend(self.memory_panel_ui(horizontal));
                     }
                     ContentType::NetworkUsage => {
-                        elements.extend(self.network_panel_ui(horizontal));
+                        content_elements.extend(self.network_panel_ui(horizontal));
                     }
                     ContentType::DiskUsage => {
-                        elements.extend(self.disks_panel_ui(horizontal));
+                        content_elements.extend(self.disks_panel_ui(horizontal));
                     }
                     ContentType::GpuInfo => {
                         for gpu in self.gpus.values() {
-                            elements.extend(self.gpu_panel_ui(gpu, horizontal));
+                            content_elements.extend(self.gpu_panel_ui(gpu, horizontal));
                         }
                     }
                 }
+            }
+            if content_elements.is_empty() {
+                elements.extend(self.simple_ui());
+            } else {
+                elements.extend(content_elements);
             }
         }
 
@@ -1355,6 +1373,12 @@ impl cosmic::Application for Minimon {
                     error!("ToggleDisableOnBattery: wrong id {id:?}");
                 }
             }
+
+            Message::ToggleContentMaster(content, enabled) => {
+                info!("Message::ToggleContentMaster({content:?}, {enabled:?})");
+                self.config.set_content_master_enabled(&content, enabled);
+                self.save_config();
+            }
             Message::ChangeContentOrder(order_change) => {
                 // Both indices are baked into the message when the row is drawn,
                 // so a shorter order arriving from the config watcher in between
@@ -1811,6 +1835,25 @@ impl Minimon {
             .push(order)
     }
 
+    fn content_master_row(&self, content: ContentType) -> Element<'_, Message> {
+        let label = match content {
+            ContentType::CpuUsage => fl!("settings-cpu"),
+            ContentType::CpuTemp => fl!("settings-cpu-temperature"),
+            ContentType::SystemLoad => fl!("sensor-system-load"),
+            ContentType::MemoryUsage => fl!("settings-memory"),
+            ContentType::NetworkUsage => fl!("settings-network"),
+            ContentType::DiskUsage => fl!("settings-disks"),
+            ContentType::GpuInfo => fl!("settings-gpu"),
+        };
+
+        settings::section()
+            .add(settings::item::builder(label).toggler(
+                self.config.content_master_enabled(&content),
+                move |toggled| Message::ToggleContentMaster(content.clone(), toggled),
+            ))
+            .into()
+    }
+
     fn cpu_settings_page(&self) -> SettingsColumn<'_> {
         if self.settings_tab() == Some(SettingsTab::CpuTemp) {
             return self.sensor_page(
@@ -1822,7 +1865,16 @@ impl Minimon {
                         .into(),
                 ],
                 Minimon::chart_preview(self.cputemp.chart(ui::PREVIEW_SIZE, ui::PREVIEW_SIZE)),
-                vec![self.cputemp.settings_ui()],
+                {
+                    let mut sections = vec![self.content_master_row(ContentType::CpuTemp)];
+                    if self.config.content_master_enabled(&ContentType::CpuTemp) {
+                        sections.push(
+                            self.cputemp
+                                .settings_ui(self.config.content_master_enabled(&ContentType::CpuTemp)),
+                        );
+                    }
+                    sections
+                }
             );
         }
 
@@ -1856,7 +1908,16 @@ impl Minimon {
                     .into(),
             ],
             preview,
-            vec![self.cpu.settings_ui()],
+            {
+                let mut sections = vec![self.content_master_row(ContentType::CpuUsage)];
+                if self.config.content_master_enabled(&ContentType::CpuUsage) {
+                    sections.push(
+                        self.cpu
+                            .settings_ui(self.config.content_master_enabled(&ContentType::CpuUsage)),
+                    );
+                }
+                sections
+            }
         )
     }
 
@@ -1870,7 +1931,7 @@ impl Minimon {
                     .class(style)
                     .into()
             });
-        Column::new()
+        let mut content = Column::new()
             .push(
                 Column::new()
                     .push(ui::readings_sensor_header(
@@ -1890,8 +1951,15 @@ impl Minimon {
                     )))
                     .spacing(cosmic::theme::spacing().space_xxs),
             )
-            .push(self.systemload.settings_ui())
-            .push(widget::text::caption(fl!("system-load-chart-description")))
+            .push(self.content_master_row(ContentType::SystemLoad))
+            .push(widget::text::caption(fl!("system-load-chart-description")));
+        if self.config.content_master_enabled(&ContentType::SystemLoad) {
+            content = content.push(
+                self.systemload
+                    .settings_ui(self.config.content_master_enabled(&ContentType::SystemLoad)),
+            );
+        }
+        content
     }
 
     fn memory_settings_page(&self) -> SettingsColumn<'_> {
@@ -1913,10 +1981,19 @@ impl Minimon {
             None,
             values,
             Minimon::chart_preview(self.memory.chart(ui::PREVIEW_SIZE, ui::PREVIEW_SIZE)),
-            vec![
-                self.memory.settings_ui(),
-                widget::text::caption(fl!("allocated-explanation")).into(),
-            ],
+            {
+                let mut sections = vec![self.content_master_row(ContentType::MemoryUsage)];
+                if self.config.content_master_enabled(&ContentType::MemoryUsage) {
+                    sections.push(
+                        self.memory.settings_ui(
+                            self.config
+                                .content_master_enabled(&ContentType::MemoryUsage),
+                        ),
+                    );
+                }
+                sections.push(widget::text::caption(fl!("allocated-explanation")).into());
+                sections
+            }
         )
     }
 
@@ -1963,16 +2040,20 @@ impl Minimon {
         let variant = self.config.network1.variant;
         let device = settings::section()
             .add(
-                settings::item::builder(fl!("enable-label"))
-                    .toggler(self.config.network1.label_visible(), move |t| {
-                        Message::ToggleNetLabel(variant, t)
-                    }),
+                settings::item::builder(fl!("enable-label")).toggler_maybe(
+                    self.config.network1.label_visible(),
+                    self.config
+                        .content_master_enabled(&ContentType::NetworkUsage)
+                        .then_some(move |t| Message::ToggleNetLabel(variant, t)),
+                ),
             )
             .add(
-                settings::item::builder(fl!("enable-icon"))
-                    .toggler(self.config.network1.icon_visible(), move |t| {
-                        Message::ToggleNetIcon(variant, t)
-                    }),
+                settings::item::builder(fl!("enable-icon")).toggler_maybe(
+                    self.config.network1.icon_visible(),
+                    self.config
+                        .content_master_enabled(&ContentType::NetworkUsage)
+                        .then_some(move |t| Message::ToggleNetIcon(variant, t)),
+                ),
             )
             .add(
                 settings::item::builder(fl!("net-use-bytes"))
@@ -1992,7 +2073,16 @@ impl Minimon {
             None,
             values,
             Minimon::chart_preview(network.chart(ui::PREVIEW_SIZE, ui::PREVIEW_SIZE)),
-            vec![network.settings_ui(), device.into()],
+            {
+                let mut sections = vec![self.content_master_row(ContentType::NetworkUsage)];
+                if self.config.content_master_enabled(&ContentType::NetworkUsage) {
+                    sections.push(network.settings_ui(
+                        self.config.content_master_enabled(&ContentType::NetworkUsage),
+                    ));
+                    sections.push(device.into());
+                }
+                sections
+            }
         )
     }
 
@@ -2041,16 +2131,20 @@ impl Minimon {
         let variant = self.config.disks1.variant;
         let device = settings::section()
             .add(
-                settings::item::builder(fl!("enable-label"))
-                    .toggler(self.config.disks1.label_visible(), move |t| {
-                        Message::ToggleDisksLabel(variant, t)
-                    }),
+                settings::item::builder(fl!("enable-label")).toggler_maybe(
+                    self.config.disks1.label_visible(),
+                    self.config
+                        .content_master_enabled(&ContentType::DiskUsage)
+                        .then_some(move |t| Message::ToggleDisksLabel(variant, t)),
+                ),
             )
             .add(
-                settings::item::builder(fl!("enable-icon"))
-                    .toggler(self.config.disks1.icon_visible(), move |t| {
-                        Message::ToggleDisksIcon(variant, t)
-                    }),
+                settings::item::builder(fl!("enable-icon")).toggler_maybe(
+                    self.config.disks1.icon_visible(),
+                    self.config
+                        .content_master_enabled(&ContentType::DiskUsage)
+                        .then_some(move |t| Message::ToggleDisksIcon(variant, t)),
+                ),
             )
             .add(
                 settings::item::builder(fl!("enable-disks-combined"))
@@ -2062,7 +2156,16 @@ impl Minimon {
             None,
             values,
             Minimon::chart_preview(disk.chart(ui::PREVIEW_SIZE, ui::PREVIEW_SIZE)),
-            vec![disk.settings_ui(), device.into()],
+            {
+                let mut sections = vec![self.content_master_row(ContentType::DiskUsage)];
+                if self.config.content_master_enabled(&ContentType::DiskUsage) {
+                    sections.push(disk.settings_ui(
+                        self.config.content_master_enabled(&ContentType::DiskUsage),
+                    ));
+                    sections.push(device.into());
+                }
+                sections
+            }
         )
     }
 
@@ -2076,17 +2179,26 @@ impl Minimon {
             Some(SettingsTab::GpuTemp) => (
                 gpu.temp.to_string(),
                 Minimon::chart_preview(gpu.temp.chart()),
-                gpu.settings_temp_ui(&config.temp),
+                gpu.settings_temp_ui(
+                    &config.temp,
+                    self.config.content_master_enabled(&ContentType::GpuInfo),
+                ),
             ),
             Some(SettingsTab::GpuVram) => (
                 gpu.vram.string(false),
                 Minimon::chart_preview(gpu.vram.chart()),
-                gpu.settings_vram_ui(&config.vram),
+                gpu.settings_vram_ui(
+                    &config.vram,
+                    self.config.content_master_enabled(&ContentType::GpuInfo),
+                ),
             ),
             _ => (
                 gpu.gpu.to_string(),
                 Minimon::chart_preview(gpu.gpu.chart()),
-                gpu.settings_usage_ui(&config.usage),
+                gpu.settings_usage_ui(
+                    &config.usage,
+                    self.config.content_master_enabled(&ContentType::GpuInfo),
+                ),
             ),
         };
 
@@ -2103,7 +2215,19 @@ impl Minimon {
                     .into(),
             ],
             preview,
-            vec![section, gpu.settings_device_ui(config)],
+            {
+                let mut sections = vec![self.content_master_row(ContentType::GpuInfo)];
+                if self.config.content_master_enabled(&ContentType::GpuInfo) {
+                    sections.push(section);
+                    sections.push(
+                        gpu.settings_device_ui(
+                            config,
+                            self.config.content_master_enabled(&ContentType::GpuInfo),
+                        ),
+                    );
+                }
+                sections
+            }
         )
     }
 
@@ -2766,27 +2890,36 @@ impl Minimon {
         // Update everything if popup open
         let all = self.popup.is_some();
 
-        if all || self.config.cpu.visible() {
+        if self.config.content_master_enabled(&ContentType::CpuUsage)
+            && (all || self.config.cpu.visible())
+        {
             self.cpu.update();
         }
 
-        if all || self.config.cputemp.visible() {
+        if self.config.content_master_enabled(&ContentType::CpuTemp)
+            && (all || self.config.cputemp.visible())
+        {
             self.cputemp.update();
         }
 
-        if all || self.config.systemload.visible() {
+        if self.config.content_master_enabled(&ContentType::SystemLoad)
+            && (all || self.config.systemload.visible())
+        {
             self.systemload.update();
         }
 
-        if all || self.config.memory.visible() {
+        if self.config.content_master_enabled(&ContentType::MemoryUsage)
+            && (all || self.config.memory.visible())
+        {
             self.memory.update();
         }
 
         let combined_network = self.config.network1.variant == NetworkVariant::Combined;
-        if all
-            || (combined_network && self.config.network1.visible())
-            || (!combined_network
-                && (self.config.network1.visible() || self.config.network1.visible()))
+        if self.config.content_master_enabled(&ContentType::NetworkUsage)
+            && (all
+                || (combined_network && self.config.network1.visible())
+                || (!combined_network
+                    && (self.config.network1.visible() || self.config.network1.visible())))
         {
             self.network1.update();
             self.network2.update();
@@ -2794,9 +2927,11 @@ impl Minimon {
 
         let combined_disks = self.config.disks1.variant == DisksVariant::Combined;
 
-        if all
-            || (combined_disks && self.config.disks1.visible())
-            || (!combined_disks && (self.config.disks1.visible() || self.config.disks2.visible()))
+        if self.config.content_master_enabled(&ContentType::DiskUsage)
+            && (all
+                || (combined_disks && self.config.disks1.visible())
+                || (!combined_disks
+                    && (self.config.disks1.visible() || self.config.disks2.visible())))
         {
             self.disks1.update();
             self.disks2.update();
@@ -2805,6 +2940,7 @@ impl Minimon {
         for gpu in &mut self.gpus.values_mut() {
             if let Some(g) = self.config.gpus.get(&gpu.id())
                 && (all || g.is_visible())
+                && self.config.content_master_enabled(&ContentType::GpuInfo)
             {
                 if all && !gpu.is_active() {
                     gpu.restart();

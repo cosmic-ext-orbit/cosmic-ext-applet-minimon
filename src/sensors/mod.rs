@@ -146,7 +146,7 @@ pub trait Sensor {
         height_hint: u16,
         width_hint: u16,
     ) -> cosmic::widget::Container<'_, crate::app::Message, cosmic::Theme, cosmic::Renderer>;
-    fn settings_ui(&'_ self) -> Element<'_, crate::app::Message>;
+    fn settings_ui(&'_ self, master_enabled: bool) -> Element<'_, crate::app::Message>;
 }
 
 pub mod cpu;
