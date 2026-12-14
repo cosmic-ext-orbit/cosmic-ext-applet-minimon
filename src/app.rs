@@ -518,8 +518,19 @@ impl cosmic::Application for Minimon {
                         content_elements.extend(self.disks_panel_ui(horizontal));
                     }
                     ContentType::GpuInfo => {
+                        // Legacy entry; expanded into the tab entries when
+                        // the config loads, kept here as a fallback.
                         for gpu in self.gpus.values() {
-                            content_elements.extend(self.gpu_panel_ui(gpu, horizontal));
+                            content_elements.extend(self.gpu_panel_ui(gpu, horizontal, None));
+                        }
+                    }
+                    ContentType::GpuUsage
+                    | ContentType::GpuTemp
+                    | ContentType::GpuVram => {
+                        for gpu in self.gpus.values() {
+                            content_elements.extend(
+                                self.gpu_panel_ui(gpu, horizontal, Some(*content)),
+                            );
                         }
                     }
                 }
@@ -1408,6 +1419,7 @@ impl Minimon {
         info!("Updating state with configuration data");
         self.config = config.clone();
         self.config.content_order.include_missing();
+        self.config.migrate_legacy_gpu_master();
         let rr = self.config.refresh_rate;
         self.refresh_rate.store(rr, atomic::Ordering::Relaxed);
         self.cpu.update_config(&config.cpu, rr);
@@ -1798,8 +1810,14 @@ impl Minimon {
                     ContentType::MemoryUsage => fl!("settings-memory"),
                     ContentType::NetworkUsage => fl!("settings-network"),
                     ContentType::DiskUsage => fl!("settings-disks"),
-                    ContentType::GpuInfo if self.has_gpus() => fl!("settings-gpu"),
-                    ContentType::CpuTemp | ContentType::GpuInfo => return None,
+                    ContentType::GpuUsage if self.has_gpus() => fl!("tab-gpu-load"),
+                    ContentType::GpuTemp if self.has_gpus() => fl!("sensor-gpu-temp"),
+                    ContentType::GpuVram if self.has_gpus() => fl!("tab-vram-load"),
+                    ContentType::CpuTemp
+                    | ContentType::GpuInfo
+                    | ContentType::GpuUsage
+                    | ContentType::GpuTemp
+                    | ContentType::GpuVram => return None,
                 };
                 Some((content.clone(), label))
             })
@@ -1862,6 +1880,9 @@ impl Minimon {
             ContentType::NetworkUsage => fl!("settings-network"),
             ContentType::DiskUsage => fl!("settings-disks"),
             ContentType::GpuInfo => fl!("settings-gpu"),
+            ContentType::GpuUsage => fl!("tab-gpu-load"),
+            ContentType::GpuTemp => fl!("sensor-gpu-temp"),
+            ContentType::GpuVram => fl!("tab-vram-load"),
         };
 
         settings::section()
@@ -2167,21 +2188,24 @@ impl Minimon {
             return Column::new();
         };
 
-        let (value, preview, section) = match self.settings_tab() {
+        let (value, preview, section, master) = match self.settings_tab() {
             Some(SettingsTab::GpuTemp) => (
                 gpu.temp.to_string(),
                 Minimon::chart_preview(gpu.temp.chart()),
                 gpu.settings_temp_ui(&config.temp),
+                ContentType::GpuTemp,
             ),
             Some(SettingsTab::GpuVram) => (
                 gpu.vram.string(false),
                 Minimon::chart_preview(gpu.vram.chart()),
                 gpu.settings_vram_ui(&config.vram),
+                ContentType::GpuVram,
             ),
             _ => (
                 gpu.gpu.to_string(),
                 Minimon::chart_preview(gpu.gpu.chart()),
                 gpu.settings_usage_ui(&config.usage),
+                ContentType::GpuUsage,
             ),
         };
 
@@ -2199,8 +2223,8 @@ impl Minimon {
             ],
             preview,
             {
-                let mut sections = vec![self.content_master_row(ContentType::GpuInfo)];
-                if self.config.content_master_enabled(&ContentType::GpuInfo) {
+                let mut sections = vec![self.content_master_row(master)];
+                if self.config.content_master_enabled(&master) {
                     sections.push(section);
                     sections.push(gpu.settings_device_ui(config));
                 }
@@ -2695,27 +2719,35 @@ impl Minimon {
         &'a self,
         gpu: &'a Gpu,
         horizontal: bool,
+        tab: Option<ContentType>,
     ) -> VecDeque<Element<'a, crate::app::Message>> {
         let size = self.core.applet.suggested_size(false);
 
         let mut elements: VecDeque<Element<Message>> = VecDeque::new();
 
-        if let Some(config) = self.config.gpus.get(&gpu.id()) {
-            let gpu_has_content = config.usage.value_visible()
-                || config.usage.chart_visible()
-                || config.temp.value_visible()
-                || config.temp.chart_visible()
-                || config.vram.value_visible()
-                || config.vram.chart_visible();
+        // `None` is the legacy single GPU entry: every tab renders, in the
+        // old fixed order. A specific tab renders only its own value/chart;
+        // the label and icon belong to the usage tab.
+        let show_usage = matches!(tab, None | Some(ContentType::GpuUsage));
+        let show_temp = matches!(tab, None | Some(ContentType::GpuTemp));
+        let show_vram = matches!(tab, None | Some(ContentType::GpuVram));
 
-            if config.usage.label_visible() && gpu_has_content {
+        if let Some(config) = self.config.gpus.get(&gpu.id()) {
+            let usage_has_content =
+                config.usage.value_visible() || config.usage.chart_visible();
+
+            if show_usage && config.usage.label_visible() && usage_has_content {
                 self.push_text_label(&mut elements, &fl!("label-gpu"));
             }
 
             let formatted_gpu = gpu.gpu.to_string();
             let formatted_vram = gpu.vram.string(!horizontal);
-            let stacked_values =
-                config.stack_values && config.usage.value_visible() && config.vram.value_visible();
+            let stacked_values = show_usage
+                && config.stack_values
+                && config.usage.value_visible()
+                && config.vram.value_visible()
+                && (tab.is_none()
+                    || self.config.content_master_enabled(&ContentType::GpuVram));
 
             if stacked_values {
                 let gpu_values = vec![
@@ -2729,7 +2761,7 @@ impl Minimon {
                     widget::space::vertical().into(),
                 ];
                 elements.push_back(Column::from_vec(gpu_values).into());
-            } else if config.usage.value_visible() {
+            } else if show_usage && config.usage.value_visible() {
                 elements.push_back(
                     self.figure_value(formatted_gpu, self.value_gpu_width)
                         .class(gpu.gpu.value_style())
@@ -2737,10 +2769,10 @@ impl Minimon {
                 );
             }
 
-            if config.usage.chart_visible() {
+            if show_usage && config.usage.chart_visible() {
                 elements.push_back(gpu.gpu.chart().height(size.0).width(size.1).into());
             }
-            if config.temp.value_visible() {
+            if show_temp && config.temp.value_visible() {
                 elements.push_back(
                     self.figure_value(gpu.temp.to_string(), self.value_temp_width)
                         .class(gpu.temp.value_style())
@@ -2748,11 +2780,11 @@ impl Minimon {
                 );
             }
 
-            if config.temp.chart_visible() {
+            if show_temp && config.temp.chart_visible() {
                 elements.push_back(gpu.temp.chart().height(size.0).width(size.1).into());
             }
 
-            if config.vram.value_visible() && !stacked_values {
+            if show_vram && config.vram.value_visible() && !stacked_values {
                 elements.push_back(
                     self.figure_value(formatted_vram, None)
                         .class(gpu.vram.value_style())
@@ -2760,20 +2792,11 @@ impl Minimon {
                 );
             }
 
-            if config.vram.chart_visible() {
+            if show_vram && config.vram.chart_visible() {
                 elements.push_back(gpu.vram.chart().height(size.0).width(size.1).into());
             }
-        }
 
-        if let Some(config) = self.config.gpus.get(&gpu.id()) {
-            let gpu_has_content = config.usage.value_visible()
-                || config.usage.chart_visible()
-                || config.temp.value_visible()
-                || config.temp.chart_visible()
-                || config.vram.value_visible()
-                || config.vram.chart_visible();
-
-            if config.usage.icon_visible() && gpu_has_content {
+            if show_usage && config.usage.icon_visible() && usage_has_content {
                 self.push_symbolic_icon(&mut elements, GPU_ICON, true);
             }
         }
@@ -2930,7 +2953,10 @@ impl Minimon {
         for gpu in &mut self.gpus.values_mut() {
             if let Some(g) = self.config.gpus.get(&gpu.id())
                 && (all || g.is_visible())
-                && self.config.content_master_enabled(&ContentType::GpuInfo)
+                && (self.config.content_master_enabled(&ContentType::GpuUsage)
+                    || self.config.content_master_enabled(&ContentType::GpuTemp)
+                    || self.config.content_master_enabled(&ContentType::GpuVram)
+                    || self.config.content_master_enabled(&ContentType::GpuInfo))
             {
                 if all && !gpu.is_active() {
                     gpu.restart();

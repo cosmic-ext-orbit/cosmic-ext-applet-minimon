@@ -876,7 +876,12 @@ pub enum ContentType {
     MemoryUsage,
     NetworkUsage,
     DiskUsage,
+    /// Legacy single GPU entry, expanded into the three tab entries below
+    /// when a stored order is loaded; kept so old configs still parse.
     GpuInfo,
+    GpuUsage,
+    GpuTemp,
+    GpuVram,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, CosmicConfigEntry, PartialEq, Eq)]
@@ -895,7 +900,9 @@ impl Default for ContentOrder {
                 ContentType::MemoryUsage,
                 ContentType::NetworkUsage,
                 ContentType::DiskUsage,
-                ContentType::GpuInfo,
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
             ],
         }
     }
@@ -904,6 +911,22 @@ impl Default for ContentOrder {
 impl ContentOrder {
     /// Make newly introduced sensors available without changing the user's order.
     pub fn include_missing(&mut self) {
+        // Orders saved before the GPU entry was split per tab hold the legacy
+        // single entry; expand it into the three tabs at its position.
+        while let Some(position) = self
+            .order
+            .iter()
+            .position(|content| *content == ContentType::GpuInfo)
+        {
+            self.order.splice(
+                position..position + 1,
+                [
+                    ContentType::GpuUsage,
+                    ContentType::GpuTemp,
+                    ContentType::GpuVram,
+                ],
+            );
+        }
         for content in Self::default().order {
             if !self.order.contains(&content) {
                 self.order.push(content);
@@ -1032,6 +1055,20 @@ impl MinimonConfig {
         self.content_order.order.insert(to, item);
         true
     }
+
+    /// Expand the legacy single GPU master switch into its three tabs,
+    /// carrying its value over to any tab that has no switch of its own yet.
+    pub fn migrate_legacy_gpu_master(&mut self) {
+        if let Some(enabled) = self.content_master.remove(&ContentType::GpuInfo) {
+            for tab in [
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
+            ] {
+                self.content_master.entry(tab).or_insert(enabled);
+            }
+        }
+    }
 }
 
 impl Default for MinimonConfig {
@@ -1147,18 +1184,18 @@ mod tests {
     fn missing_content_master_entries_default_to_enabled() {
         let config = MinimonConfig::default();
         assert!(config.content_master_enabled(&ContentType::CpuUsage));
-        assert!(config.content_master_enabled(&ContentType::GpuInfo));
+        assert!(config.content_master_enabled(&ContentType::GpuUsage));
 
         let mut config = MinimonConfig::default();
         config.set_content_master_enabled(&ContentType::CpuUsage, false);
         assert!(!config.content_master_enabled(&ContentType::CpuUsage));
-        assert!(config.content_master_enabled(&ContentType::GpuInfo));
+        assert!(config.content_master_enabled(&ContentType::GpuUsage));
     }
 
     #[test]
     fn upgrading_content_order_preserves_custom_positions_and_is_idempotent() {
         let original = vec![
-            ContentType::GpuInfo,
+            ContentType::GpuVram,
             ContentType::DiskUsage,
             ContentType::NetworkUsage,
             ContentType::MemoryUsage,
@@ -1171,8 +1208,14 @@ mod tests {
         order.include_missing();
         order.include_missing();
         assert_eq!(&order.order[..original.len()], original.as_slice());
-        assert_eq!(order.order.last(), Some(&ContentType::SystemLoad));
-        assert_eq!(order.order.len(), original.len() + 1);
+        // Missing entries are appended in default order: SystemLoad, then the
+        // remaining GPU tabs.
+        assert_eq!(order.order[original.len()], ContentType::SystemLoad);
+        assert_eq!(
+            order.order[original.len() + 1..],
+            [ContentType::GpuUsage, ContentType::GpuTemp]
+        );
+        assert_eq!(order.order.len(), original.len() + 3);
     }
 
     #[test]
@@ -1186,25 +1229,83 @@ mod tests {
     #[test]
     fn upgrading_content_order_appends_all_missing_sensors_in_default_order() {
         let mut order = ContentOrder {
-            order: vec![ContentType::GpuInfo],
+            order: vec![ContentType::CpuUsage],
         };
-        let expected = std::iter::once(ContentType::GpuInfo)
-            .chain(
-                ContentOrder::default()
-                    .order
-                    .into_iter()
-                    .filter(|kind| *kind != ContentType::GpuInfo),
-            )
-            .collect::<Vec<_>>();
+        let mut expected = vec![ContentType::CpuUsage];
+        expected.extend(
+            ContentOrder::default()
+                .order
+                .into_iter()
+                .filter(|kind| *kind != ContentType::CpuUsage),
+        );
         order.include_missing();
         order.include_missing();
         assert_eq!(order.order, expected);
     }
 
     #[test]
+    fn legacy_gpu_entry_expands_into_its_tabs_at_its_position() {
+        let mut order = ContentOrder {
+            order: vec![
+                ContentType::MemoryUsage,
+                ContentType::GpuInfo,
+                ContentType::CpuUsage,
+            ],
+        };
+        order.include_missing();
+        assert_eq!(
+            order.order[..5],
+            [
+                ContentType::MemoryUsage,
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
+                ContentType::CpuUsage,
+            ]
+        );
+        assert!(!order.order.contains(&ContentType::GpuInfo));
+    }
+
+    #[test]
+    fn stored_legacy_gpu_order_parses_and_expands() {
+        // What a config saved before the GPU split looks like on disk: the
+        // enum variant names, unchanged. It must still deserialize today and
+        // then expand into the tab entries.
+        let mut order: ContentOrder =
+            serde_json::from_str(r#"{"order":["MemoryUsage","GpuInfo","CpuUsage"]}"#)
+                .expect("legacy stored order still parses");
+        order.include_missing();
+        assert_eq!(
+            order.order[..5],
+            [
+                ContentType::MemoryUsage,
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
+                ContentType::CpuUsage,
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_gpu_master_switch_carries_over_to_its_tabs() {
+        let mut config = MinimonConfig::default();
+        config.set_content_master_enabled(&ContentType::GpuInfo, false);
+        config.set_content_master_enabled(&ContentType::GpuTemp, true);
+        config.migrate_legacy_gpu_master();
+
+        assert!(!config.content_master_enabled(&ContentType::GpuUsage));
+        // A tab with its own switch keeps it.
+        assert!(config.content_master_enabled(&ContentType::GpuTemp));
+        assert!(!config.content_master_enabled(&ContentType::GpuVram));
+        assert!(!config.content_master.contains_key(&ContentType::GpuInfo));
+    }
+
+    #[test]
     fn disabling_content_moves_it_to_the_head_of_the_disabled_group() {
         let mut config = MinimonConfig::default();
-        // Default order: Cpu, CpuTemp, SystemLoad, Memory, Network, Disk, Gpu.
+        // Default order: Cpu, CpuTemp, SystemLoad, Memory, Network, Disk,
+        // GpuUsage, GpuTemp, GpuVram.
 
         // The first entry turned off has no disabled group to head yet.
         config.set_content_master_enabled(&ContentType::DiskUsage, false);
@@ -1222,7 +1323,9 @@ mod tests {
                 ContentType::NetworkUsage,
                 ContentType::CpuUsage,
                 ContentType::DiskUsage,
-                ContentType::GpuInfo,
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
             ]
         );
 
@@ -1238,7 +1341,9 @@ mod tests {
                 ContentType::SystemLoad,
                 ContentType::CpuUsage,
                 ContentType::DiskUsage,
-                ContentType::GpuInfo,
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
             ]
         );
 
