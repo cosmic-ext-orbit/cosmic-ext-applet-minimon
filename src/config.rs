@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use cosmic::{
     cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry},
@@ -868,7 +868,7 @@ impl Default for GpuConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy, PartialOrd, Ord, Hash)]
 pub enum ContentType {
     CpuUsage,
     CpuTemp,
@@ -876,7 +876,12 @@ pub enum ContentType {
     MemoryUsage,
     NetworkUsage,
     DiskUsage,
+    /// Legacy single GPU entry, expanded into the three tab entries below
+    /// when a stored order is loaded; kept so old configs still parse.
     GpuInfo,
+    GpuUsage,
+    GpuTemp,
+    GpuVram,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, CosmicConfigEntry, PartialEq, Eq)]
@@ -895,7 +900,9 @@ impl Default for ContentOrder {
                 ContentType::MemoryUsage,
                 ContentType::NetworkUsage,
                 ContentType::DiskUsage,
-                ContentType::GpuInfo,
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
             ],
         }
     }
@@ -904,11 +911,51 @@ impl Default for ContentOrder {
 impl ContentOrder {
     /// Make newly introduced sensors available without changing the user's order.
     pub fn include_missing(&mut self) {
+        // Orders saved before the GPU entry was split per tab hold the legacy
+        // single entry; expand it into the three tabs at its position.
+        while let Some(position) = self
+            .order
+            .iter()
+            .position(|content| *content == ContentType::GpuInfo)
+        {
+            self.order.splice(
+                position..position + 1,
+                [
+                    ContentType::GpuUsage,
+                    ContentType::GpuTemp,
+                    ContentType::GpuVram,
+                ],
+            );
+        }
         for content in Self::default().order {
             if !self.order.contains(&content) {
                 self.order.push(content);
             }
         }
+    }
+
+    /// Fold a reorder of the currently displayed entries back into the full
+    /// order: displayed entries take the slots they occupied before, in their
+    /// new sequence, while entries that were not displayed (hardware that is
+    /// not present) keep their place. Returns whether the order changed.
+    pub fn apply_visible_order(&mut self, visible_order: &[ContentType]) -> bool {
+        let mut remaining = visible_order.iter();
+        let mut reordered = Vec::with_capacity(self.order.len());
+        for content in &self.order {
+            if visible_order.contains(content) {
+                match remaining.next() {
+                    Some(next) => reordered.push(*next),
+                    None => reordered.push(*content),
+                }
+            } else {
+                reordered.push(*content);
+            }
+        }
+        reordered.extend(remaining.copied());
+
+        let changed = reordered != self.order;
+        self.order = reordered;
+        changed
     }
 }
 
@@ -931,6 +978,9 @@ pub struct MinimonConfig {
     pub disks1: DisksConfig,
     pub disks2: DisksConfig,
 
+    #[serde(default)]
+    pub content_master: BTreeMap<ContentType, bool>,
+
     pub gpus: HashMap<String, GpuConfig>,
 
     pub sysmon: Option<String>,
@@ -938,6 +988,87 @@ pub struct MinimonConfig {
     pub panel_spacing: u16,
 
     pub content_order: ContentOrder,
+}
+
+impl MinimonConfig {
+    pub fn content_master_enabled(&self, content: &ContentType) -> bool {
+        self.content_master.get(content).copied().unwrap_or(true)
+    }
+
+    pub fn set_content_master_enabled(&mut self, content: &ContentType, enabled: bool) {
+        self.content_master.insert(content.clone(), enabled);
+    }
+
+    /// Move a just-disabled entry to the head of the disabled group, ahead of
+    /// every entry that was already disabled, so the most recently turned-off
+    /// tile is the first one in the off list. The caller sets the master
+    /// switch first. Returns whether the order changed.
+    pub fn move_to_disabled_start(&mut self, content: &ContentType) -> bool {
+        let order = &self.content_order.order;
+        let Some(from) = order.iter().position(|entry| entry == content) else {
+            return false;
+        };
+        // The first entry disabled before this one; `content` is disabled by
+        // now, so it has to be skipped when looking for the head.
+        let Some(mut to) = order
+            .iter()
+            .position(|entry| entry != content && !self.content_master_enabled(entry))
+        else {
+            return false;
+        };
+        if to > from {
+            // Removing the entry shifts the disabled head one slot left.
+            to -= 1;
+        }
+        if from == to {
+            return false;
+        }
+        let item = self.content_order.order.remove(from);
+        self.content_order.order.insert(to, item);
+        true
+    }
+
+    /// Move a just-enabled entry to the end of the enabled group, after every
+    /// entry that was already enabled, so the most recently turned-on tile is
+    /// the last one in the on list. The caller sets the master switch first.
+    /// Returns whether the order changed.
+    pub fn move_to_enabled_end(&mut self, content: &ContentType) -> bool {
+        let order = &self.content_order.order;
+        let Some(from) = order.iter().position(|entry| entry == content) else {
+            return false;
+        };
+        // The last entry enabled before this one; `content` is enabled by
+        // now, so it has to be skipped when looking for the tail.
+        let Some(last) = order
+            .iter()
+            .rposition(|entry| entry != content && self.content_master_enabled(entry))
+        else {
+            return false;
+        };
+        if from == last + 1 {
+            return false;
+        }
+        // Removing the entry shifts the enabled tail one slot left when the
+        // entry sat before it.
+        let to = if from < last { last } else { last + 1 };
+        let item = self.content_order.order.remove(from);
+        self.content_order.order.insert(to, item);
+        true
+    }
+
+    /// Expand the legacy single GPU master switch into its three tabs,
+    /// carrying its value over to any tab that has no switch of its own yet.
+    pub fn migrate_legacy_gpu_master(&mut self) {
+        if let Some(enabled) = self.content_master.remove(&ContentType::GpuInfo) {
+            for tab in [
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
+            ] {
+                self.content_master.entry(tab).or_insert(enabled);
+            }
+        }
+    }
 }
 
 impl Default for MinimonConfig {
@@ -966,6 +1097,7 @@ impl Default for MinimonConfig {
                 variant: DisksVariant::Read,
                 ..Default::default()
             },
+            content_master: BTreeMap::new(),
             gpus: HashMap::new(),
             sysmon: None,
             panel_spacing: 3, // Slider setting for cosmic.space_xs()
@@ -1049,9 +1181,21 @@ mod tests {
     }
 
     #[test]
+    fn missing_content_master_entries_default_to_enabled() {
+        let config = MinimonConfig::default();
+        assert!(config.content_master_enabled(&ContentType::CpuUsage));
+        assert!(config.content_master_enabled(&ContentType::GpuUsage));
+
+        let mut config = MinimonConfig::default();
+        config.set_content_master_enabled(&ContentType::CpuUsage, false);
+        assert!(!config.content_master_enabled(&ContentType::CpuUsage));
+        assert!(config.content_master_enabled(&ContentType::GpuUsage));
+    }
+
+    #[test]
     fn upgrading_content_order_preserves_custom_positions_and_is_idempotent() {
         let original = vec![
-            ContentType::GpuInfo,
+            ContentType::GpuVram,
             ContentType::DiskUsage,
             ContentType::NetworkUsage,
             ContentType::MemoryUsage,
@@ -1064,8 +1208,14 @@ mod tests {
         order.include_missing();
         order.include_missing();
         assert_eq!(&order.order[..original.len()], original.as_slice());
-        assert_eq!(order.order.last(), Some(&ContentType::SystemLoad));
-        assert_eq!(order.order.len(), original.len() + 1);
+        // Missing entries are appended in default order: SystemLoad, then the
+        // remaining GPU tabs.
+        assert_eq!(order.order[original.len()], ContentType::SystemLoad);
+        assert_eq!(
+            order.order[original.len() + 1..],
+            [ContentType::GpuUsage, ContentType::GpuTemp]
+        );
+        assert_eq!(order.order.len(), original.len() + 3);
     }
 
     #[test]
@@ -1079,18 +1229,180 @@ mod tests {
     #[test]
     fn upgrading_content_order_appends_all_missing_sensors_in_default_order() {
         let mut order = ContentOrder {
-            order: vec![ContentType::GpuInfo],
+            order: vec![ContentType::CpuUsage],
         };
-        let expected = std::iter::once(ContentType::GpuInfo)
-            .chain(
-                ContentOrder::default()
-                    .order
-                    .into_iter()
-                    .filter(|kind| *kind != ContentType::GpuInfo),
-            )
-            .collect::<Vec<_>>();
+        let mut expected = vec![ContentType::CpuUsage];
+        expected.extend(
+            ContentOrder::default()
+                .order
+                .into_iter()
+                .filter(|kind| *kind != ContentType::CpuUsage),
+        );
         order.include_missing();
         order.include_missing();
         assert_eq!(order.order, expected);
+    }
+
+    #[test]
+    fn legacy_gpu_entry_expands_into_its_tabs_at_its_position() {
+        let mut order = ContentOrder {
+            order: vec![
+                ContentType::MemoryUsage,
+                ContentType::GpuInfo,
+                ContentType::CpuUsage,
+            ],
+        };
+        order.include_missing();
+        assert_eq!(
+            order.order[..5],
+            [
+                ContentType::MemoryUsage,
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
+                ContentType::CpuUsage,
+            ]
+        );
+        assert!(!order.order.contains(&ContentType::GpuInfo));
+    }
+
+    #[test]
+    fn stored_legacy_gpu_order_parses_and_expands() {
+        // What a config saved before the GPU split looks like on disk: the
+        // enum variant names, unchanged. It must still deserialize today and
+        // then expand into the tab entries.
+        let mut order: ContentOrder =
+            serde_json::from_str(r#"{"order":["MemoryUsage","GpuInfo","CpuUsage"]}"#)
+                .expect("legacy stored order still parses");
+        order.include_missing();
+        assert_eq!(
+            order.order[..5],
+            [
+                ContentType::MemoryUsage,
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
+                ContentType::CpuUsage,
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_gpu_master_switch_carries_over_to_its_tabs() {
+        let mut config = MinimonConfig::default();
+        config.set_content_master_enabled(&ContentType::GpuInfo, false);
+        config.set_content_master_enabled(&ContentType::GpuTemp, true);
+        config.migrate_legacy_gpu_master();
+
+        assert!(!config.content_master_enabled(&ContentType::GpuUsage));
+        // A tab with its own switch keeps it.
+        assert!(config.content_master_enabled(&ContentType::GpuTemp));
+        assert!(!config.content_master_enabled(&ContentType::GpuVram));
+        assert!(!config.content_master.contains_key(&ContentType::GpuInfo));
+    }
+
+    #[test]
+    fn disabling_content_moves_it_to_the_head_of_the_disabled_group() {
+        let mut config = MinimonConfig::default();
+        // Default order: Cpu, CpuTemp, SystemLoad, Memory, Network, Disk,
+        // GpuUsage, GpuTemp, GpuVram.
+
+        // The first entry turned off has no disabled group to head yet.
+        config.set_content_master_enabled(&ContentType::DiskUsage, false);
+        assert!(!config.move_to_disabled_start(&ContentType::DiskUsage));
+
+        // The next one turned off lands ahead of it.
+        config.set_content_master_enabled(&ContentType::CpuUsage, false);
+        assert!(config.move_to_disabled_start(&ContentType::CpuUsage));
+        assert_eq!(
+            config.content_order.order,
+            [
+                ContentType::CpuTemp,
+                ContentType::SystemLoad,
+                ContentType::MemoryUsage,
+                ContentType::NetworkUsage,
+                ContentType::CpuUsage,
+                ContentType::DiskUsage,
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
+            ]
+        );
+
+        // And the next ahead of that one.
+        config.set_content_master_enabled(&ContentType::SystemLoad, false);
+        assert!(config.move_to_disabled_start(&ContentType::SystemLoad));
+        assert_eq!(
+            config.content_order.order,
+            [
+                ContentType::CpuTemp,
+                ContentType::MemoryUsage,
+                ContentType::NetworkUsage,
+                ContentType::SystemLoad,
+                ContentType::CpuUsage,
+                ContentType::DiskUsage,
+                ContentType::GpuUsage,
+                ContentType::GpuTemp,
+                ContentType::GpuVram,
+            ]
+        );
+
+        // Already heading the group: nothing left to move.
+        assert!(!config.move_to_disabled_start(&ContentType::SystemLoad));
+    }
+
+    #[test]
+    fn enabling_content_moves_it_to_the_end_of_the_enabled_group() {
+        let mut config = MinimonConfig::default();
+        config.set_content_master_enabled(&ContentType::DiskUsage, false);
+        config.move_to_disabled_start(&ContentType::DiskUsage);
+        config.set_content_master_enabled(&ContentType::CpuUsage, false);
+        config.move_to_disabled_start(&ContentType::CpuUsage);
+        // Order is now CpuTemp, SystemLoad, Memory, Network, Cpu, Disk, Gpu,
+        // with Cpu heading the disabled group ahead of Disk.
+
+        config.set_content_master_enabled(&ContentType::CpuUsage, true);
+        assert!(config.move_to_enabled_end(&ContentType::CpuUsage));
+        // Cpu is now after Gpu, the last entry that was already enabled, so
+        // it ends the enabled group in the displayed (partitioned) order.
+        assert_eq!(
+            config.content_order.order.last(),
+            Some(&ContentType::CpuUsage)
+        );
+
+        // Already ending the group: nothing left to move.
+        assert!(!config.move_to_enabled_end(&ContentType::CpuUsage));
+    }
+
+    #[test]
+    fn applying_a_visible_order_only_moves_the_displayed_entries() {
+        // GpuInfo stands for an entry that was not displayed; it keeps its slot
+        // while the displayed entries take their new sequence around it.
+        let mut order = ContentOrder {
+            order: vec![
+                ContentType::CpuUsage,
+                ContentType::GpuInfo,
+                ContentType::MemoryUsage,
+                ContentType::DiskUsage,
+            ],
+        };
+        let visible = [
+            ContentType::DiskUsage,
+            ContentType::CpuUsage,
+            ContentType::MemoryUsage,
+        ];
+        assert!(order.apply_visible_order(&visible));
+        assert_eq!(
+            order.order,
+            [
+                ContentType::DiskUsage,
+                ContentType::GpuInfo,
+                ContentType::CpuUsage,
+                ContentType::MemoryUsage,
+            ]
+        );
+
+        // Reapplying the same visible order is not a change.
+        assert!(!order.apply_visible_order(&visible));
     }
 }
