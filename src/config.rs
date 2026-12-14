@@ -868,7 +868,7 @@ impl Default for GpuConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy, PartialOrd, Ord, Hash)]
 pub enum ContentType {
     CpuUsage,
     CpuTemp,
@@ -910,6 +910,30 @@ impl ContentOrder {
             }
         }
     }
+
+    /// Fold a reorder of the currently displayed entries back into the full
+    /// order: displayed entries take the slots they occupied before, in their
+    /// new sequence, while entries that were not displayed (hardware that is
+    /// not present) keep their place. Returns whether the order changed.
+    pub fn apply_visible_order(&mut self, visible_order: &[ContentType]) -> bool {
+        let mut remaining = visible_order.iter();
+        let mut reordered = Vec::with_capacity(self.order.len());
+        for content in &self.order {
+            if visible_order.contains(content) {
+                match remaining.next() {
+                    Some(next) => reordered.push(*next),
+                    None => reordered.push(*content),
+                }
+            } else {
+                reordered.push(*content);
+            }
+        }
+        reordered.extend(remaining.copied());
+
+        let changed = reordered != self.order;
+        self.order = reordered;
+        changed
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, CosmicConfigEntry, PartialEq)]
@@ -950,6 +974,63 @@ impl MinimonConfig {
 
     pub fn set_content_master_enabled(&mut self, content: &ContentType, enabled: bool) {
         self.content_master.insert(content.clone(), enabled);
+    }
+
+    /// Move a just-disabled entry to the head of the disabled group, ahead of
+    /// every entry that was already disabled, so the most recently turned-off
+    /// tile is the first one in the off list. The caller sets the master
+    /// switch first. Returns whether the order changed.
+    pub fn move_to_disabled_start(&mut self, content: &ContentType) -> bool {
+        let order = &self.content_order.order;
+        let Some(from) = order.iter().position(|entry| entry == content) else {
+            return false;
+        };
+        // The first entry disabled before this one; `content` is disabled by
+        // now, so it has to be skipped when looking for the head.
+        let Some(mut to) = order
+            .iter()
+            .position(|entry| entry != content && !self.content_master_enabled(entry))
+        else {
+            return false;
+        };
+        if to > from {
+            // Removing the entry shifts the disabled head one slot left.
+            to -= 1;
+        }
+        if from == to {
+            return false;
+        }
+        let item = self.content_order.order.remove(from);
+        self.content_order.order.insert(to, item);
+        true
+    }
+
+    /// Move a just-enabled entry to the end of the enabled group, after every
+    /// entry that was already enabled, so the most recently turned-on tile is
+    /// the last one in the on list. The caller sets the master switch first.
+    /// Returns whether the order changed.
+    pub fn move_to_enabled_end(&mut self, content: &ContentType) -> bool {
+        let order = &self.content_order.order;
+        let Some(from) = order.iter().position(|entry| entry == content) else {
+            return false;
+        };
+        // The last entry enabled before this one; `content` is enabled by
+        // now, so it has to be skipped when looking for the tail.
+        let Some(last) = order
+            .iter()
+            .rposition(|entry| entry != content && self.content_master_enabled(entry))
+        else {
+            return false;
+        };
+        if from == last + 1 {
+            return false;
+        }
+        // Removing the entry shifts the enabled tail one slot left when the
+        // entry sat before it.
+        let to = if from < last { last } else { last + 1 };
+        let item = self.content_order.order.remove(from);
+        self.content_order.order.insert(to, item);
+        true
     }
 }
 
@@ -1118,5 +1199,105 @@ mod tests {
         order.include_missing();
         order.include_missing();
         assert_eq!(order.order, expected);
+    }
+
+    #[test]
+    fn disabling_content_moves_it_to_the_head_of_the_disabled_group() {
+        let mut config = MinimonConfig::default();
+        // Default order: Cpu, CpuTemp, SystemLoad, Memory, Network, Disk, Gpu.
+
+        // The first entry turned off has no disabled group to head yet.
+        config.set_content_master_enabled(&ContentType::DiskUsage, false);
+        assert!(!config.move_to_disabled_start(&ContentType::DiskUsage));
+
+        // The next one turned off lands ahead of it.
+        config.set_content_master_enabled(&ContentType::CpuUsage, false);
+        assert!(config.move_to_disabled_start(&ContentType::CpuUsage));
+        assert_eq!(
+            config.content_order.order,
+            [
+                ContentType::CpuTemp,
+                ContentType::SystemLoad,
+                ContentType::MemoryUsage,
+                ContentType::NetworkUsage,
+                ContentType::CpuUsage,
+                ContentType::DiskUsage,
+                ContentType::GpuInfo,
+            ]
+        );
+
+        // And the next ahead of that one.
+        config.set_content_master_enabled(&ContentType::SystemLoad, false);
+        assert!(config.move_to_disabled_start(&ContentType::SystemLoad));
+        assert_eq!(
+            config.content_order.order,
+            [
+                ContentType::CpuTemp,
+                ContentType::MemoryUsage,
+                ContentType::NetworkUsage,
+                ContentType::SystemLoad,
+                ContentType::CpuUsage,
+                ContentType::DiskUsage,
+                ContentType::GpuInfo,
+            ]
+        );
+
+        // Already heading the group: nothing left to move.
+        assert!(!config.move_to_disabled_start(&ContentType::SystemLoad));
+    }
+
+    #[test]
+    fn enabling_content_moves_it_to_the_end_of_the_enabled_group() {
+        let mut config = MinimonConfig::default();
+        config.set_content_master_enabled(&ContentType::DiskUsage, false);
+        config.move_to_disabled_start(&ContentType::DiskUsage);
+        config.set_content_master_enabled(&ContentType::CpuUsage, false);
+        config.move_to_disabled_start(&ContentType::CpuUsage);
+        // Order is now CpuTemp, SystemLoad, Memory, Network, Cpu, Disk, Gpu,
+        // with Cpu heading the disabled group ahead of Disk.
+
+        config.set_content_master_enabled(&ContentType::CpuUsage, true);
+        assert!(config.move_to_enabled_end(&ContentType::CpuUsage));
+        // Cpu is now after Gpu, the last entry that was already enabled, so
+        // it ends the enabled group in the displayed (partitioned) order.
+        assert_eq!(
+            config.content_order.order.last(),
+            Some(&ContentType::CpuUsage)
+        );
+
+        // Already ending the group: nothing left to move.
+        assert!(!config.move_to_enabled_end(&ContentType::CpuUsage));
+    }
+
+    #[test]
+    fn applying_a_visible_order_only_moves_the_displayed_entries() {
+        // GpuInfo stands for an entry that was not displayed; it keeps its slot
+        // while the displayed entries take their new sequence around it.
+        let mut order = ContentOrder {
+            order: vec![
+                ContentType::CpuUsage,
+                ContentType::GpuInfo,
+                ContentType::MemoryUsage,
+                ContentType::DiskUsage,
+            ],
+        };
+        let visible = [
+            ContentType::DiskUsage,
+            ContentType::CpuUsage,
+            ContentType::MemoryUsage,
+        ];
+        assert!(order.apply_visible_order(&visible));
+        assert_eq!(
+            order.order,
+            [
+                ContentType::DiskUsage,
+                ContentType::GpuInfo,
+                ContentType::CpuUsage,
+                ContentType::MemoryUsage,
+            ]
+        );
+
+        // Reapplying the same visible order is not a change.
+        assert!(!order.apply_visible_order(&visible));
     }
 }

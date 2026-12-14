@@ -14,7 +14,7 @@ use std::{fs, time};
 use cosmic::app::{Core, Task};
 use cosmic::iced::window::Id;
 use cosmic::iced::{self, Subscription};
-use cosmic::iced::{Limits, Padding};
+use cosmic::iced::{Length, Limits, Padding};
 use cosmic::widget::about::About;
 use cosmic::widget::segmented_button;
 use cosmic::widget::{Column, Row, container, settings, spin_button, text};
@@ -223,10 +223,12 @@ pub struct Minimon {
     value_temp_width: Option<f32>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ContentOrderChange {
-    pub current_index: usize,
-    pub new_index: usize,
+/// The three-bars grip at the left of a Content order row.
+fn content_order_drag_handle<'a>() -> Element<'a, Message> {
+    widget::icon::from_name("open-menu-symbolic")
+        .symbolic(true)
+        .size(16)
+        .into()
 }
 
 #[derive(Debug, Clone)]
@@ -321,7 +323,7 @@ pub enum Message {
 
     ToggleContentMaster(ContentType, bool),
 
-    ChangeContentOrder(ContentOrderChange),
+    ContentOrderReordered(Vec<ContentType>),
 }
 
 /// The settings popup is built from columns of `settings::section()` lists.
@@ -1377,25 +1379,24 @@ impl cosmic::Application for Minimon {
             Message::ToggleContentMaster(content, enabled) => {
                 info!("Message::ToggleContentMaster({content:?}, {enabled:?})");
                 self.config.set_content_master_enabled(&content, enabled);
+                if !enabled {
+                    // A newly disabled entry heads the disabled group that
+                    // is listed after every enabled one.
+                    self.config.move_to_disabled_start(&content);
+                } else {
+                    // A newly enabled entry ends the enabled group.
+                    self.config.move_to_enabled_end(&content);
+                }
                 self.save_config();
             }
-            Message::ChangeContentOrder(order_change) => {
-                // Both indices are baked into the message when the row is drawn,
-                // so a shorter order arriving from the config watcher in between
-                // would make the swap panic.
-                let len = self.config.content_order.order.len();
-                if order_change.new_index == order_change.current_index
-                    || order_change.new_index >= len
-                    || order_change.current_index >= len
-                {
-                    return Task::none();
-                }
-
-                self.config
+            Message::ContentOrderReordered(visible_order) => {
+                if self
+                    .config
                     .content_order
-                    .order
-                    .swap(order_change.current_index, order_change.new_index);
-                self.save_config();
+                    .apply_visible_order(&visible_order)
+                {
+                    self.save_config();
+                }
             }
         }
         Task::none()
@@ -1777,16 +1778,17 @@ impl Minimon {
 
         let mut order = settings::section().title(fl!("content-order"));
 
-        // Entries for hardware that is not present are left out, so the arrows
-        // have to swap with the neighbouring *visible* entry rather than with
-        // whatever happens to sit next in the list.
-        let visible: Vec<(usize, String)> = self
+        // Entries for hardware that is not present are left out. Enabled
+        // entries come first in their configured order, master-disabled ones
+        // last, and only enabled rows can be dragged to reorder. Each row
+        // carries the same master switch as the sensor's own settings page,
+        // so the two stay in sync.
+        let mut visible: Vec<(ContentType, String)> = self
             .config
             .content_order
             .order
             .iter()
-            .enumerate()
-            .filter_map(|(index, content)| {
+            .filter_map(|content| {
                 let label = match content {
                     ContentType::CpuUsage => fl!("settings-cpu"),
                     ContentType::CpuTemp if self.cputemp.is_found() => {
@@ -1799,35 +1801,51 @@ impl Minimon {
                     ContentType::GpuInfo if self.has_gpus() => fl!("settings-gpu"),
                     ContentType::CpuTemp | ContentType::GpuInfo => return None,
                 };
-                Some((index, label))
+                Some((content.clone(), label))
             })
             .collect();
+        visible.sort_by_key(|(content, _)| !self.config.content_master_enabled(content));
 
-        for (position, (index, label)) in visible.iter().enumerate() {
-            let swap_with = |other: &(usize, String)| {
-                Message::ChangeContentOrder(ContentOrderChange {
-                    current_index: *index,
-                    new_index: other.0,
-                })
-            };
-            let move_up = position.checked_sub(1).map(|p| swap_with(&visible[p]));
-            let move_down = visible.get(position + 1).map(swap_with);
+        // The reorderable list is a single section item, so it misses the
+        // padding, minimum height and divider the section gives every other
+        // item; each row reproduces them itself. The section wrapper still
+        // supplies the horizontal padding, hence the zero there.
+        let mut reorderable = widget::reorderable_flex_row(Message::ContentOrderReordered);
+        for (position, (content, label)) in visible.iter().enumerate() {
+            let enabled = self.config.content_master_enabled(content);
 
-            order = order.add(
-                widget::row::with_capacity(3)
-                    .push(
-                        widget::button::icon(widget::icon::from_name("pan-up-symbolic"))
-                            .on_press_maybe(move_up),
-                    )
-                    .push(
-                        widget::button::icon(widget::icon::from_name("pan-down-symbolic"))
-                            .on_press_maybe(move_down),
-                    )
-                    .push(text::body(label.clone()))
+            let row = widget::row::with_capacity(4)
+                .push(content_order_drag_handle())
+                .push(text::body(label.clone()))
+                .push(widget::space::horizontal())
+                .push(widget::toggler(enabled).on_toggle({
+                    let content = *content;
+                    move |toggled| Message::ToggleContentMaster(content, toggled)
+                }))
+                .align_y(Alignment::Center)
+                .spacing(cosmic::theme::spacing().space_xxs)
+                .width(Length::Fill);
+
+            let mut child = widget::column::with_capacity(2);
+            if position > 0 {
+                child = child.push(widget::divider::horizontal::default());
+            }
+            child = child.push(
+                widget::row::with_capacity(2)
+                    .push(row)
+                    .push(widget::Space::new().height(32))
                     .align_y(Alignment::Center)
-                    .spacing(cosmic::theme::spacing().space_xxs),
+                    .padding([cosmic::theme::spacing().space_xxs, 0])
+                    .width(Length::Fill),
             );
+
+            reorderable = if enabled {
+                reorderable.push(*content, child)
+            } else {
+                reorderable.push_locked(*content, child)
+            };
         }
+        order = order.add(reorderable);
 
         Column::new()
             .push(text::title3(*SETTINGS_GENERAL_HEADING))
@@ -2223,10 +2241,22 @@ impl Minimon {
 
     fn simple_ui(&'_ self) -> VecDeque<Element<'_, crate::app::Message>> {
         let mut elements: VecDeque<Element<Message>> = VecDeque::new();
+        // The app icon itself, at the same glyph size `push_symbolic_icon`
+        // gives the sensor logos, in a shrink-wrapping custom button carrying
+        // half the applet's standard padding. The Transparent class keeps it
+        // background-less like the bare sensor icons (the custom button's
+        // default Standard class paints a theme background).
+        let size = self.core.applet.suggested_size(true);
+        let (major, minor) = self.core.applet.suggested_padding(true);
+        let (horizontal, vertical) = if self.core.applet.is_horizontal() {
+            (major / 2, minor / 2)
+        } else {
+            (minor / 2, major / 2)
+        };
         elements.push_front(
-            self.core
-                .applet
-                .icon_button(ICON)
+            widget::button::custom(widget::icon::from_name(ICON).size(size.1))
+                .class(widget::button::ButtonClass::Transparent)
+                .padding([vertical, horizontal])
                 .on_press(Message::TogglePopup)
                 .into(),
         );
