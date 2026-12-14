@@ -6,9 +6,7 @@ use sysinfo::Networks;
 
 use crate::{
     colorpicker::DemoGraph,
-    config::{
-        ChartColors, ChartKind, ColorVariant, DeviceKind, NetworkConfig, NetworkVariant, ThemeMode,
-    },
+    config::{ChartColors, ChartKind, ColorVariant, DeviceKind, NetworkConfig, NetworkVariant, ThemeMode},
     fl,
     svg_graph::SvgColors,
 };
@@ -361,19 +359,23 @@ impl Sensor for Network {
         super::svg_icon_container::<Message>(svg)
     }
 
-    fn settings_ui(&'_ self, master_enabled: bool) -> Element<'_, crate::app::Message> {
+    fn settings_ui(&'_ self) -> Element<'_, crate::app::Message> {
         let config = &self.config;
         let variant = config.variant;
 
         let mut section = settings::section()
-            .add(settings::item::builder(fl!("enable-chart")).toggler_maybe(
-                config.chart_visible(),
-                master_enabled.then_some(move |t| Message::ToggleNetChart(variant, t)),
-            ))
-            .add(settings::item::builder(fl!("enable-value")).toggler_maybe(
-                config.value_visible(),
-                master_enabled.then_some(move |t| Message::ToggleNetValue(variant, t)),
-            ))
+            .add(
+                settings::item::builder(fl!("enable-chart"))
+                    .toggler(config.chart_visible(), move |t| {
+                        Message::ToggleNetChart(variant, t)
+                    }),
+            )
+            .add(
+                settings::item::builder(fl!("enable-value"))
+                    .toggler(config.value_visible(), move |t| {
+                        Message::ToggleNetValue(variant, t)
+                    }),
+            )
             .add(crate::ui::value_colors_row(
                 config.use_graph_colors,
                 DeviceKind::Network(variant),

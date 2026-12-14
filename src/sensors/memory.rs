@@ -339,32 +339,32 @@ impl Sensor for Memory {
         super::svg_icon_container::<Message>(svg)
     }
 
-    fn settings_ui(&'_ self, master_enabled: bool) -> Element<'_, crate::app::Message> {
+    fn settings_ui(&'_ self) -> Element<'_, crate::app::Message> {
         let config = &self.config;
         let kind = self.graph_kind();
 
         settings::section()
-            .add(settings::item::builder(fl!("enable-chart")).toggler_maybe(
-                config.chart_visible(),
-                master_enabled.then_some(Message::ToggleMemoryChart),
-            ))
-            .add(settings::item::builder(fl!("enable-value")).toggler_maybe(
-                config.value_visible(),
-                master_enabled.then_some(Message::ToggleMemoryValue),
-            ))
+            .add(
+                settings::item::builder(fl!("enable-chart"))
+                    .toggler(config.chart_visible(), Message::ToggleMemoryChart),
+            )
+            .add(
+                settings::item::builder(fl!("enable-value"))
+                    .toggler(config.value_visible(), Message::ToggleMemoryValue),
+            )
             .add(crate::ui::value_colors_row(
                 config.use_graph_colors,
                 DeviceKind::Memory,
                 None,
             ))
-            .add(settings::item::builder(fl!("enable-label")).toggler_maybe(
-                config.label_visible(),
-                master_enabled.then_some(Message::ToggleMemoryLabel),
-            ))
-            .add(settings::item::builder(fl!("enable-icon")).toggler_maybe(
-                config.icon_visible(),
-                master_enabled.then_some(Message::ToggleMemoryIcon),
-            ))
+            .add(
+                settings::item::builder(fl!("enable-label"))
+                    .toggler(config.label_visible(), Message::ToggleMemoryLabel),
+            )
+            .add(
+                settings::item::builder(fl!("enable-icon"))
+                    .toggler(config.icon_visible(), Message::ToggleMemoryIcon),
+            )
             .add(
                 settings::item::builder(fl!("memory-as-percentage"))
                     .toggler(config.percentage, Message::ToggleMemoryPercentage),

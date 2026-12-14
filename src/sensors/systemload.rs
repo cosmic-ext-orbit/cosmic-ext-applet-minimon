@@ -144,29 +144,29 @@ impl Sensor for SystemLoad {
         super::svg_icon_container::<Message>(svg)
     }
 
-    fn settings_ui(&self, master_enabled: bool) -> Element<'_, Message> {
+    fn settings_ui(&self) -> Element<'_, Message> {
         settings::section()
-            .add(settings::item::builder(fl!("enable-chart")).toggler_maybe(
-                self.config.chart_visible(),
-                master_enabled.then_some(Message::ToggleSystemLoadChart),
-            ))
-            .add(settings::item::builder(fl!("enable-value")).toggler_maybe(
-                self.config.value_visible(),
-                master_enabled.then_some(Message::ToggleSystemLoadValue),
-            ))
+            .add(
+                settings::item::builder(fl!("enable-chart"))
+                    .toggler(self.config.chart_visible(), Message::ToggleSystemLoadChart),
+            )
+            .add(
+                settings::item::builder(fl!("enable-value"))
+                    .toggler(self.config.value_visible(), Message::ToggleSystemLoadValue),
+            )
             .add(crate::ui::value_colors_row(
                 self.config.use_graph_colors,
                 DeviceKind::SystemLoad,
                 None,
             ))
-            .add(settings::item::builder(fl!("enable-label")).toggler_maybe(
-                self.config.label_visible(),
-                master_enabled.then_some(Message::ToggleSystemLoadLabel),
-            ))
-            .add(settings::item::builder(fl!("enable-icon")).toggler_maybe(
-                self.config.icon_visible(),
-                master_enabled.then_some(Message::ToggleSystemLoadIcon),
-            ))
+            .add(
+                settings::item::builder(fl!("enable-label"))
+                    .toggler(self.config.label_visible(), Message::ToggleSystemLoadLabel),
+            )
+            .add(
+                settings::item::builder(fl!("enable-icon"))
+                    .toggler(self.config.icon_visible(), Message::ToggleSystemLoadIcon),
+            )
             .add(crate::ui::chart_colors_row(
                 crate::ui::chart_swatch(self.config.colors(), ChartKind::Line, ThemeMode::current()),
                 Message::ColorPickerOpen(DeviceKind::SystemLoad, ChartKind::Line, None),
